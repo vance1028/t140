@@ -93,18 +93,108 @@ function initSchema(conn) {
       created_at   TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    -- 站内通知（投递落地后的通知主表）
+    CREATE TABLE IF NOT EXISTS notifications (
+      id            INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      type          TEXT NOT NULL,
+      title         TEXT NOT NULL,
+      content       TEXT NOT NULL,
+      context_json  TEXT,
+      read_status   TEXT NOT NULL DEFAULT 'unread',
+      read_at       TEXT,
+      created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    -- 通知订阅配置：谁收什么事、走什么渠道
+    CREATE TABLE IF NOT EXISTS notification_subscriptions (
+      id            INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      scope_type    TEXT NOT NULL,
+      scope_value   TEXT,
+      event_type    TEXT NOT NULL,
+      channels_json TEXT NOT NULL DEFAULT '["inbox"]',
+      enabled       INTEGER NOT NULL DEFAULT 1,
+      created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    -- 通知任务队列表（入队 → 异步投递 → 成功/失败/死信）
+    CREATE TABLE IF NOT EXISTS notification_tasks (
+      id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+      idempotency_key    TEXT NOT NULL UNIQUE,
+      event_type         TEXT NOT NULL,
+      template_vars_json TEXT NOT NULL,
+      recipient_ids_json TEXT NOT NULL,
+      status             TEXT NOT NULL DEFAULT 'pending',
+      attempts           INTEGER NOT NULL DEFAULT 0,
+      max_attempts       INTEGER NOT NULL DEFAULT 5,
+      next_attempt_at    TEXT NOT NULL DEFAULT (datetime('now')),
+      last_error         TEXT,
+      created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at         TEXT NOT NULL DEFAULT (datetime('now')),
+      processed_at       TEXT
+    );
+
+    -- 通知任务投递明细（每用户 × 每渠道一条，幂等去重的落点）
+    CREATE TABLE IF NOT EXISTS notification_task_deliveries (
+      id              INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id         INTEGER NOT NULL REFERENCES notification_tasks(id) ON DELETE CASCADE,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      user_id         INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      channel         TEXT NOT NULL,
+      status          TEXT NOT NULL DEFAULT 'pending',
+      attempts        INTEGER NOT NULL DEFAULT 0,
+      notification_id INTEGER REFERENCES notifications(id) ON DELETE SET NULL,
+      last_error      TEXT,
+      created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
+      delivered_at    TEXT
+    );
+
+    -- 蜜源花期窗口表（供定时扫描和转场提醒使用）
+    CREATE TABLE IF NOT EXISTS honey_flow_windows (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      district    TEXT NOT NULL,
+      nectar_name TEXT NOT NULL,
+      start_date  TEXT NOT NULL,
+      end_date    TEXT NOT NULL,
+      note        TEXT,
+      created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE INDEX IF NOT EXISTS idx_hives_apiary       ON hives(apiary_id);
     CREATE INDEX IF NOT EXISTS idx_inspections_hive   ON inspections(hive_id);
     CREATE INDEX IF NOT EXISTS idx_harvests_apiary    ON harvests(apiary_id);
     CREATE INDEX IF NOT EXISTS idx_apiaries_district  ON apiaries(district);
+
+    CREATE INDEX IF NOT EXISTS idx_notifications_user          ON notifications(user_id, read_status);
+    CREATE INDEX IF NOT EXISTS idx_notif_subs_user_event       ON notification_subscriptions(user_id, event_type, enabled);
+    CREATE INDEX IF NOT EXISTS idx_notif_subs_scope            ON notification_subscriptions(scope_type, scope_value, event_type, enabled);
+    CREATE INDEX IF NOT EXISTS idx_notif_tasks_status_next     ON notification_tasks(status, next_attempt_at);
+    CREATE INDEX IF NOT EXISTS idx_notif_task_deliveries_task  ON notification_task_deliveries(task_id);
+    CREATE INDEX IF NOT EXISTS idx_notif_task_deliveries_uniq  ON notification_task_deliveries(idempotency_key);
   `);
 }
 
 /** 清空所有业务数据（测试用）。 */
 function resetAll() {
   const conn = getDb();
-  conn.exec('DELETE FROM harvests; DELETE FROM inspections; DELETE FROM hives; DELETE FROM apiaries; DELETE FROM users;');
-  conn.exec("DELETE FROM sqlite_sequence WHERE name IN ('harvests','inspections','hives','apiaries','users');");
+  conn.exec(`
+    DELETE FROM notification_task_deliveries;
+    DELETE FROM notification_tasks;
+    DELETE FROM notification_subscriptions;
+    DELETE FROM notifications;
+    DELETE FROM honey_flow_windows;
+    DELETE FROM harvests;
+    DELETE FROM inspections;
+    DELETE FROM hives;
+    DELETE FROM apiaries;
+    DELETE FROM users;
+  `);
+  conn.exec("DELETE FROM sqlite_sequence WHERE name IN (" +
+    "'notification_task_deliveries','notification_tasks','notification_subscriptions'," +
+    "'notifications','honey_flow_windows','harvests','inspections','hives','apiaries','users');");
 }
 
 function close() {

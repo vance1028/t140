@@ -4,6 +4,7 @@ const express = require('express');
 const store = require('../data/store');
 const { authRequired, requireRole } = require('../auth');
 const { sendData, sendError } = require('../utils/http');
+const { triggerSettlementReady } = require('../notification/events');
 
 const router = express.Router();
 
@@ -25,7 +26,9 @@ router.post('/', requireRole('admin', 'operator'), (req, res) => {
   }
   if (!store.getApiaryById(Number(apiaryId))) return sendError(res, 400, '所属蜂场不存在');
   if (store.getHarvestByBatchNo(batchNo)) return sendError(res, 409, '批次号已存在');
-  return sendData(res, 201, store.createHarvest({ ...req.body, apiaryId: Number(apiaryId) }));
+  const rec = store.createHarvest({ ...req.body, apiaryId: Number(apiaryId) });
+  triggerSettlementReady({ harvestBatchNo: rec.batchNo });
+  return sendData(res, 201, rec);
 });
 
 module.exports = router;

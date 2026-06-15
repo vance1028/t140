@@ -3,6 +3,7 @@
 // 测试使用内存库，必须在 require 任何用到 db 的模块之前设置。
 process.env.DB_FILE = ':memory:';
 process.env.JWT_SECRET = 'test-secret';
+process.env.NOTIFICATION_ENABLED = 'false';
 
 const test = require('node:test');
 const assert = require('node:assert');
@@ -168,4 +169,175 @@ test('不存在的接口返回 404', async () => {
   beforeEachReset();
   const res = await request(app).get('/api/not-exist');
   assert.strictEqual(res.status, 404);
+});
+
+const notification = require('../src/notification');
+const { EVENT_TYPES } = require('../src/notification/templates');
+const store = require('../src/data/store');
+
+test('通知中心：健康预警入队后 dispatcher 跑批能生成站内通知', async () => {
+  beforeEachReset();
+  const token = await loginAs('admin', 'admin123');
+
+  const apiaries = (await request(app).get('/api/apiaries').set('Authorization', `Bearer ${token}`)).body.data;
+  const a1 = apiaries.find((a) => a.code === 'FC-ABA-001');
+  const hives = (await request(app).get(`/api/hives?apiaryId=${a1.id}`).set('Authorization', `Bearer ${token}`)).body.data;
+  const targetHive = hives[0];
+
+  const trigger = await request(app)
+    .post('/api/notifications/trigger/health-warning')
+    .set('Authorization', `Bearer ${token}`)
+    .send({ apiaryId: a1.id, hiveId: targetHive.id, warningType: 'queenless', warningMessage: '测试失王预警' });
+  assert.strictEqual(trigger.status, 202, JSON.stringify(trigger.body));
+  assert.ok(!trigger.body.data.skipped || trigger.body.data.reason === 'duplicate');
+
+  const run = await request(app)
+    .post('/api/notifications/dispatcher/run')
+    .set('Authorization', `Bearer ${token}`)
+    .send({ batchSize: 50 });
+  assert.strictEqual(run.status, 200);
+  assert.ok(run.body.data.picked >= 1);
+
+  const inbox = await request(app).get('/api/notifications').set('Authorization', `Bearer ${token}`);
+  assert.strictEqual(inbox.status, 200);
+  assert.ok(Array.isArray(inbox.body.data.items));
+
+  const keeperToken = await loginAs('keeper', 'keeper123');
+  const keeperInbox = await request(app).get('/api/notifications').set('Authorization', `Bearer ${keeperToken}`);
+  assert.strictEqual(keeperInbox.status, 200);
+  const notifications = keeperInbox.body.data.items;
+  assert.ok(notifications.length >= 1, `养蜂员王养蜂至少应收到1条通知，实际${notifications.length}条`);
+  const hit = notifications.find((n) =>
+    (n.title && n.title.indexOf(targetHive.code) >= 0) ||
+    (n.content && (n.content.indexOf(targetHive.code) >= 0 || n.content.indexOf('王养蜂') >= 0))
+  );
+  assert.ok(hit, `至少应有一条通知渲染出目标蜂群变量（${targetHive.code}），实际通知：${JSON.stringify(notifications.map((n) => ({ t: n.title, c: n.content })))}`);
+});
+
+test('通知中心：订阅列表、创建、更新、删除流', async () => {
+  beforeEachReset();
+  const token = await loginAs('admin', 'admin123');
+
+  const meta = await request(app).get('/api/notifications/subscriptions/meta').set('Authorization', `Bearer ${token}`);
+  assert.strictEqual(meta.status, 200);
+  assert.ok(meta.body.data.eventTypes.some((e) => e.value === EVENT_TYPES.HEALTH_WARNING));
+  assert.ok(meta.body.data.channels.some((c) => c.name === 'inbox'));
+
+  const list = await request(app).get('/api/notifications/subscriptions').set('Authorization', `Bearer ${token}`);
+  assert.strictEqual(list.status, 200);
+  assert.ok(Array.isArray(list.body.data));
+  assert.ok(list.body.data.length >= 1, '种子数据默认应创建订阅');
+
+  const create = await request(app)
+    .post('/api/notifications/subscriptions')
+    .set('Authorization', `Bearer ${token}`)
+    .send({ scopeType: 'apiary', scopeValue: '1', eventType: EVENT_TYPES.HARVEST_READY, channels: ['inbox', 'email'] });
+  assert.strictEqual(create.status, 201, JSON.stringify(create.body));
+  assert.strictEqual(create.body.data.scopeType, 'apiary');
+
+  const subId = create.body.data.id;
+  const patch = await request(app)
+    .patch(`/api/notifications/subscriptions/${subId}`)
+    .set('Authorization', `Bearer ${token}`)
+    .send({ enabled: false, channels: ['sms'] });
+  assert.strictEqual(patch.status, 200);
+  assert.strictEqual(patch.body.data.enabled, false);
+  assert.deepStrictEqual(patch.body.data.channels, ['sms']);
+
+  const del = await request(app)
+    .delete(`/api/notifications/subscriptions/${subId}`)
+    .set('Authorization', `Bearer ${token}`);
+  assert.strictEqual(del.status, 200);
+  assert.strictEqual(del.body.data.deleted, true);
+
+  const gone = await request(app)
+    .delete(`/api/notifications/subscriptions/${subId}`)
+    .set('Authorization', `Bearer ${token}`);
+  assert.strictEqual(gone.status, 404);
+});
+
+test('通知中心：入队幂等，同事件重复触发不会创建多任务', async () => {
+  beforeEachReset();
+  const token = await loginAs('admin', 'admin123');
+
+  const apiaries = (await request(app).get('/api/apiaries').set('Authorization', `Bearer ${token}`)).body.data;
+  const a1 = apiaries.find((a) => a.code === 'FC-ABA-001');
+  const hives = (await request(app).get(`/api/hives?apiaryId=${a1.id}`).set('Authorization', `Bearer ${token}`)).body.data;
+  const targetHive = hives[0];
+
+  const tasksBefore = store.listPendingNotificationTasks(1000).length;
+  const t1 = await request(app)
+    .post('/api/notifications/trigger/health-warning')
+    .set('Authorization', `Bearer ${token}`)
+    .send({ apiaryId: a1.id, hiveId: targetHive.id, warningType: 'dedupe', warningMessage: 'dedupe-test' });
+  const t2 = await request(app)
+    .post('/api/notifications/trigger/health-warning')
+    .set('Authorization', `Bearer ${token}`)
+    .send({ apiaryId: a1.id, hiveId: targetHive.id, warningType: 'dedupe', warningMessage: 'dedupe-test' });
+  const t3 = await request(app)
+    .post('/api/notifications/trigger/health-warning')
+    .set('Authorization', `Bearer ${token}`)
+    .send({ apiaryId: a1.id, hiveId: targetHive.id, warningType: 'dedupe', warningMessage: 'dedupe-test' });
+
+  assert.strictEqual(t1.status, 202);
+  assert.strictEqual(t2.status, 202);
+  assert.strictEqual(t3.status, 202);
+  assert.strictEqual(t1.body.data.skipped, false, '首次应成功入队');
+  assert.ok(t2.body.data.skipped, '第二次应跳过（幂等）');
+  assert.ok(t3.body.data.skipped, '第三次应跳过（幂等）');
+
+  const tasksAfter = store.listPendingNotificationTasks(1000).length;
+  assert.strictEqual(tasksAfter - tasksBefore, 1, '同 bucket 同事件只应多出1条任务');
+});
+
+test('通知中心：标记单条已读、全部已读、未读计数', async () => {
+  beforeEachReset();
+  const token = await loginAs('admin', 'admin123');
+
+  const trigger = await request(app)
+    .post('/api/notifications/broadcast')
+    .set('Authorization', `Bearer ${token}`)
+    .send({ title: '全社公告测试', content: '全部用户都应收到' });
+  assert.strictEqual(trigger.status, 202);
+
+  notification.dispatcher.runBatch(50);
+
+  const unreadBefore = await request(app).get('/api/notifications/unread-count').set('Authorization', `Bearer ${token}`);
+  assert.strictEqual(unreadBefore.status, 200);
+  assert.ok(unreadBefore.body.data.unread >= 1, `至少有1条未读，实际${unreadBefore.body.data.unread}`);
+
+  const list = await request(app).get('/api/notifications?readStatus=unread').set('Authorization', `Bearer ${token}`);
+  assert.strictEqual(list.status, 200);
+  const firstUnread = list.body.data.items[0];
+  assert.ok(firstUnread);
+
+  const readOne = await request(app)
+    .post(`/api/notifications/${firstUnread.id}/read`)
+    .set('Authorization', `Bearer ${token}`);
+  assert.strictEqual(readOne.status, 200);
+  assert.strictEqual(readOne.body.data.readStatus, 'read');
+
+  const readAll = await request(app)
+    .post('/api/notifications/read-all')
+    .set('Authorization', `Bearer ${token}`);
+  assert.strictEqual(readAll.status, 200);
+  assert.ok(readAll.body.data.changed >= 0);
+
+  const unreadAfter = await request(app).get('/api/notifications/unread-count').set('Authorization', `Bearer ${token}`);
+  assert.strictEqual(unreadAfter.body.data.unread, 0, '全部已读后应为0');
+});
+
+test('通知中心：定时扫描 run 接口返回三类扫描结果', async () => {
+  beforeEachReset();
+  const token = await loginAs('admin', 'admin123');
+
+  const res = await request(app)
+    .post('/api/notifications/scan/run')
+    .set('Authorization', `Bearer ${token}`)
+    .send({ inspection: { thresholdDays: 0 } });
+  assert.strictEqual(res.status, 202);
+  const names = res.body.data.map((r) => r.name);
+  assert.ok(names.includes('inspection-due'));
+  assert.ok(names.includes('honey-flow'));
+  assert.ok(names.includes('winter-feed'));
 });

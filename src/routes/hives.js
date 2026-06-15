@@ -4,6 +4,7 @@ const express = require('express');
 const store = require('../data/store');
 const { authRequired, requireRole } = require('../auth');
 const { sendData, sendError, parseId } = require('../utils/http');
+const { triggerHealthWarning } = require('../notification/events');
 
 const router = express.Router();
 
@@ -44,10 +45,26 @@ router.get('/:id/inspections', (req, res) => {
 router.post('/:id/inspections', requireRole('admin', 'operator'), (req, res) => {
   try {
     const id = parseId(req.params.id);
-    if (!store.getHiveById(id)) return sendError(res, 404, '蜂箱不存在');
-    const { inspectDate } = req.body || {};
+    const hive = store.getHiveById(id);
+    if (!hive) return sendError(res, 404, '蜂箱不存在');
+    const { inspectDate, hasQueen, disease } = req.body || {};
     if (!inspectDate) return sendError(res, 400, '检查日期不能为空');
     const rec = store.createInspection({ ...req.body, hiveId: id, inspectorId: req.user.id });
+
+    if (hasQueen === false) {
+      triggerHealthWarning({
+        apiaryId: hive.apiaryId, hiveId: id,
+        warningType: 'queenless', warningMessage: '检查确认失王',
+      });
+    }
+    if (disease && disease !== 'none') {
+      const labelMap = { varroa: '检测到蜂螨', nosema: '疑似孢子虫病', sacbrood: '发现囊状幼虫病', other: '病害异常' };
+      triggerHealthWarning({
+        apiaryId: hive.apiaryId, hiveId: id,
+        warningType: `disease:${disease}`,
+        warningMessage: labelMap[disease] || `检查发现 ${disease}`,
+      });
+    }
     return sendData(res, 201, rec);
   } catch (e) {
     return sendError(res, e.statusCode || 500, e.message);

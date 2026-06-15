@@ -1,6 +1,7 @@
 'use strict';
 
 const store = require('./data/store');
+const { createDefaultSubscriptionsForUser } = require('./notification/subscription');
 
 /**
  * 写入初始种子数据：管理员 / 养蜂员 / 观察员各一个账号，
@@ -12,9 +13,13 @@ function seed() {
     return { skipped: true };
   }
 
-  store.createUser({ username: 'admin', password: 'admin123', name: '系统管理员', role: 'admin' });
+  const admin = store.createUser({ username: 'admin', password: 'admin123', name: '系统管理员', role: 'admin' });
   const keeper = store.createUser({ username: 'keeper', password: 'keeper123', name: '王养蜂', role: 'operator' });
-  store.createUser({ username: 'viewer', password: 'viewer123', name: '李观察', role: 'viewer' });
+  const viewer = store.createUser({ username: 'viewer', password: 'viewer123', name: '李观察', role: 'viewer' });
+
+  const adminSubs = createDefaultSubscriptionsForUser(admin.id, admin.name, admin.role);
+  const keeperSubs = createDefaultSubscriptionsForUser(keeper.id, keeper.name, keeper.role);
+  const viewerSubs = createDefaultSubscriptionsForUser(viewer.id, viewer.name, viewer.role);
 
   const a1 = store.createApiary({
     code: 'FC-ABA-001', name: '阿坝高山中蜂场', location: '阿坝州黑水县色尔古寨',
@@ -60,6 +65,30 @@ function seed() {
     product: 'royal_jelly', quantityKg: 1.2, note: '蜂王浆，冷链暂存',
   });
 
+  const today = new Date();
+  const fmt = (d) => d.toISOString().slice(0, 10);
+  const plusDays = (n) => { const d = new Date(); d.setDate(d.getDate() + n); return fmt(d); };
+
+  const flows = [
+    { district: '阿坝州', nectarName: '高山百花', startDate: plusDays(3), endDate: plusDays(30), note: '阿坝州核心流蜜期，建议转场' },
+    { district: '雅安市', nectarName: '五倍子', startDate: plusDays(10), endDate: plusDays(25), note: '宝兴县林下五倍子花期' },
+    { district: '凉山州', nectarName: '野坝子', startDate: plusDays(45), endDate: plusDays(75), note: '越冬前最后蜜源' },
+  ];
+  const flowRecs = flows.map((f) => store.createHoneyFlowWindow(f));
+
+  const notificationEvents = require('./notification/events');
+  const triggered = [];
+  triggered.push(notificationEvents.triggerHealthWarning({
+    apiaryId: a1.id, hiveId: hiveRecs[2].id,
+    warningType: 'queenless', warningMessage: '疑似失王',
+  }));
+  triggered.push(notificationEvents.triggerSettlementReady({ harvestBatchNo: 'HV-2026-0001' }));
+  triggered.push(notificationEvents.triggerBroadcast({
+    title: '欢迎使用中蜂合作社通知中心',
+    content: '本平台将对蜂群健康、巡检到期、采收时机、转场窗口、结算单等关键事件自动提醒，请及时关注。',
+    fromUserId: admin.id,
+  }));
+
   return {
     skipped: false,
     users: 3,
@@ -67,6 +96,9 @@ function seed() {
     hives: hiveRecs.length,
     inspections: 3,
     harvests: 2,
+    subscriptions: adminSubs.length + keeperSubs.length + viewerSubs.length,
+    honeyFlowWindows: flowRecs.length,
+    triggeredNotifications: triggered,
   };
 }
 
